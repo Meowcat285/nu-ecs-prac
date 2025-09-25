@@ -58,7 +58,7 @@ add_library(RENDERING_BACKEND INTERFACE)
 # Determines which rendering backend is used
 if(NOT DEFINED SKL_RENDER_SYS)
         set(SKL_RENDER_SYS "Default" CACHE STRING "Which graphics API should the rendering backend be based on")
-        set_property(CACHE SKL_RENDER_SYS PROPERTY STRINGS "Default" "WebGPU" "Vulkan")
+        set_property(CACHE SKL_RENDER_SYS PROPERTY STRINGS "Default" "WebGPU" "Vulkan" "DX12")
 endif()
 
 if(NOT DEFINED SKL_ENABLE_EDITOR_MODE)
@@ -145,6 +145,10 @@ else()
                 if(NOT ${SKL_RENDER_SYS} STREQUAL "WebGPU")
                         message(FATAL_ERROR "Apple devices currently only support WebGPU backends")
                 endif()
+        elseif(NOT WIN32)
+                if(${SKL_RENDER_SYS} STREQUAL "DX12")
+                        message(FATAL_ERROR "DX12 is only supported on Windows")
+                endif()
         endif()
 endif()
 
@@ -171,11 +175,29 @@ if(${SKL_RENDER_SYS} STREQUAL "Vulkan")
                 SKL_RENDERER=0
         )
         target_link_libraries(RENDERING_BACKEND INTERFACE vulkan-backend)
+elseif(${SKL_RENDER_SYS} STREQUAL "DX12")
+        set(DX12_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/dx12_backend)
+        add_library(dx12-backend SHARED
+                ${DX12_SRC_DIR}/renderer_dx12.cpp
+                ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp)
+        target_link_libraries(dx12-backend PRIVATE
+                SHARED_DEPENDENCIES
+                d3d12
+                dxgi
+                d3dcompiler)
+        target_include_directories(dx12-backend PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/src
+                $<BUILD_INTERFACE:${imgui_SOURCE_DIR}>)
+        target_compile_definitions(RENDERING_BACKEND INTERFACE
+                SKL_RENDERER=2
+        )
+        target_link_libraries(RENDERING_BACKEND INTERFACE dx12-backend)
 elseif(${SKL_RENDER_SYS} STREQUAL "WebGPU")
         # Includes backend dll as part of projects
         add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/wgpu_backend wgpu-backend)
         # Allows for switching off certain pieces of logic not supported by certain backends
-        target_compile_definitions(RENDERING_BACKEND INTERFACE 
+        target_compile_definitions(RENDERING_BACKEND INTERFACE
                 SKL_RENDERER=1
         )
         target_link_libraries(RENDERING_BACKEND INTERFACE wgpu-backend)
@@ -261,6 +283,37 @@ if(NOT EMSCRIPTEN)
                         MAIN_DEPENDENCY ${SHADER}
                         OUTPUT ${SHADER_OUT_NAME}
                         COMMAND ${SLANGC} ${SHADER} -o ${SHADER_OUT_NAME} -target spirv -fvk-use-entrypoint-name -emit-spirv-directly -fvk-use-scalar-layout -matrix-layout-row-major
+                        VERBATIM)
+                endforeach()
+
+                add_custom_target(build_shaders DEPENDS ${SHADER_OUT_NAMES})
+
+                add_dependencies(platform build_shaders)
+        elseif(SKL_RENDER_SYS STREQUAL "DX12")
+                file(GLOB SHADERS_VS "${SHADERS_IN_DIR}/color.slang" "${SHADERS_IN_DIR}/cubemap.slang" "${SHADERS_IN_DIR}/depth.slang")
+                file(GLOB SHADERS_PS "${SHADERS_IN_DIR}/color.slang" "${SHADERS_IN_DIR}/cubemap.slang")
+
+                set(SLANGC "slangc")
+
+                foreach(SHADER ${SHADERS_VS})
+                    get_filename_component(SHADER_NAME ${SHADER} NAME_WE)
+                    set(SHADER_OUT_NAME "${SHADERS_OUT_DIR}/${SHADER_NAME}.vs.dxil")
+                    list(APPEND SHADER_OUT_NAMES ${SHADER_OUT_NAME})
+                    add_custom_command(
+                        OUTPUT ${SHADER_OUT_NAME}
+                        COMMAND ${SLANGC} ${SHADER} -entry vertexMain -o ${SHADER_OUT_NAME} -target dxil -profile sm_6_3
+                        MAIN_DEPENDENCY ${SHADER}
+                        VERBATIM)
+                endforeach()
+
+                foreach(SHADER ${SHADERS_PS})
+                    get_filename_component(SHADER_NAME ${SHADER} NAME_WE)
+                    set(SHADER_OUT_NAME "${SHADERS_OUT_DIR}/${SHADER_NAME}.ps.dxil")
+                    list(APPEND SHADER_OUT_NAMES ${SHADER_OUT_NAME})
+                    add_custom_command(
+                        OUTPUT ${SHADER_OUT_NAME}
+                        COMMAND ${SLANGC} ${SHADER} -entry fragmentMain -o ${SHADER_OUT_NAME} -target dxil -profile sm_6_3
+                        MAIN_DEPENDENCY ${SHADER}
                         VERBATIM)
                 endforeach()
 
