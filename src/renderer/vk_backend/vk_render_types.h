@@ -1,3 +1,13 @@
+#include "renderer/render_types.h"
+
+// From shaders/cluster.slang
+#define MAX_LIGHTS_PER_CLUSTER 64
+#define CLUSTER_SIZE_X 16
+#define CLUSTER_SIZE_Y 9
+#define CLUSTER_SIZE_Z 24
+#define NUM_CLUSTERS (CLUSTER_SIZE_X * CLUSTER_SIZE_Y * CLUSTER_SIZE_Z)
+#define MAX_LIGHTS 1024
+
 // Represents a data buffer stored on the GPU
 struct AllocatedBuffer
 {
@@ -50,50 +60,69 @@ struct VkDirLightData
     glm::vec3 specular;
 };
 
-struct VkSpotLightData
+
+// NEW STRUCTS FOR CLUSTERED RENDERING
+
+struct ClusterAABB {
+    glm::vec4 min;
+    glm::vec4 max;
+};
+
+struct PointLight
+{
+    glm::vec3 position;
+    float radius;
+    glm::vec3 color;
+    float intensity;
+    uint32_t shadowID;
+    float maxRange;
+};
+
+struct SpotLight
 {
     glm::mat4 lightSpace;
-
     glm::vec3 position;
+    float radius;
+    glm::vec3 color;
+    float intensity;
     glm::vec3 direction;
-    u32 shadowIndex;
-
-    glm::vec3 diffuse;
-    glm::vec3 specular;
-
-    f32 innerCutoff;
-    f32 outerCutoff;
-    f32 range;
+    float innerConeAngle;
+    float outerConeAngle;
+    uint32_t shadowID;
 };
 
-struct VkPointLightData
+struct LightGrid
 {
-    glm::vec3 position;
-    u32 shadowIndex;
-
-    glm::vec3 diffuse;
-    glm::vec3 specular;
-
-    f32 constant;
-    f32 linear;
-    f32 quadratic;
-
-    f32 maxRange;
+    uint32_t offset;
+    uint32_t count;
 };
 
-// Represents the direction of the skylight, and the descriptor id of the shadowmap (CPU->GPU)
-struct FragPushConstants
+// Push constants for the color pass
+struct ColorPushConstants
 {
+    VkDeviceAddress cameraAddress;
+    VkDeviceAddress objectAddress;
+    VkDeviceAddress vertexAddress;
     VkDeviceAddress dirLightAddress;
     VkDeviceAddress dirCascadeAddress;
-    VkDeviceAddress spotLightAddress;
-    VkDeviceAddress pointLightAddress;
-    u32 dirLightCount;
-    u32 dirCascadeCount;
-    u32 spotLightCount;
-    u32 pointLightCount;
+    uint32_t dirLightCount;
+    uint32_t dirCascadeCount;
     glm::vec3 ambientLight;
+    float zNear;
+    float zFar;
 };
+
+// Push constants for the cluster culling compute shader
+struct ClusterPushConstants
+{
+    glm::mat4 viewMatrix;
+    glm::mat4 projectionMatrix;
+    uint32_t pointLightCount;
+    uint32_t spotLightCount;
+    float zNear;
+    float zFar;
+};
+
 
 struct CubemapPushConstants
 {
@@ -114,8 +143,14 @@ struct FrameData
     AllocatedBuffer objectBuffer;
     AllocatedBuffer dirLightBuffer;
     AllocatedBuffer dirCascadeBuffer;
-    AllocatedBuffer spotLightBuffer;
+
+    // New cluster buffers
+    AllocatedBuffer clusterAABBs;
+    AllocatedBuffer lightGrid;
+    AllocatedBuffer lightIndexList;
     AllocatedBuffer pointLightBuffer;
+    AllocatedBuffer spotLightBuffer;
+    VkDescriptorSet clusterDescriptorSet;
 };
 
 struct LightEntry

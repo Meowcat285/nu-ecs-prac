@@ -74,14 +74,17 @@ FrameData frames[NUM_FRAMES];
 VkPipelineLayout depthPipelineLayout;
 VkPipelineLayout cubemapPipelineLayout;
 VkPipelineLayout colorPipelineLayout;
+VkPipelineLayout clusterPipelineLayout;
 VkPipeline shadowPipeline;
 VkPipeline cascadedPipeline;
 VkPipeline cubemapPipeline;
 VkPipeline depthPipeline;
 VkPipeline colorPipeline;
+VkPipeline clusterPipeline;
 
 VkDescriptorPool descriptorPool;
 VkDescriptorSetLayout texDescriptorLayout;
+VkDescriptorSetLayout clusterDescriptorLayout;
 VkDescriptorSet texDescriptorSet;
 
 u32 frameNum;
@@ -716,20 +719,32 @@ void InitPipelines(RenderPipelineInitInfo& info)
                                                   VMA_ALLOCATION_CREATE_MAPPED_BIT
                                                   | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
                                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-        frames[i].spotLightBuffer = CreateBuffer(device, allocator,
-                                                 sizeof(VkSpotLightData) * 256,
-                                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                                                 | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                                 VMA_ALLOCATION_CREATE_MAPPED_BIT
-                                                 | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
-                                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         frames[i].pointLightBuffer = CreateBuffer(device, allocator,
-                                                  sizeof(VkPointLightData) * 256,
-                                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                                                  | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                                  VMA_ALLOCATION_CREATE_MAPPED_BIT
-                                                  | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+                                                  sizeof(PointLight) * MAX_LIGHTS,
+                                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                                  VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
                                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+
+        frames[i].spotLightBuffer = CreateBuffer(device, allocator,
+                                                   sizeof(SpotLight) * MAX_LIGHTS,
+                                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                                   VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+                                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+
+        frames[i].clusterAABBs = CreateBuffer(device, allocator,
+                                              sizeof(ClusterAABB) * NUM_CLUSTERS,
+                                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                              0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+        frames[i].lightGrid = CreateBuffer(device, allocator,
+                                           sizeof(LightGrid) * NUM_CLUSTERS,
+                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                           0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+        frames[i].lightIndexList = CreateBuffer(device, allocator,
+                                                sizeof(uint32_t) * MAX_LIGHTS_PER_CLUSTER * NUM_CLUSTERS,
+                                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                                0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     }
 
     mainCamIndex = CreateCameraBuffer(1);
@@ -745,6 +760,7 @@ void InitPipelines(RenderPipelineInitInfo& info)
     VkShaderModule colorShader = CreateShaderModuleFromFile("shaders/color.spv");
     VkShaderModule colorVertShader = colorShader;
     VkShaderModule colorFragShader = colorShader;
+    VkShaderModule clusterCullingShader = CreateShaderModuleFromFile("shaders/cluster_culling.comp.spv");
 #else
     VkShaderModule depthShader = CreateShaderModuleFromFile("shaders/depth.vert.spv");
     
@@ -773,14 +789,17 @@ void InitPipelines(RenderPipelineInitInfo& info)
     VkPipelineShaderStageCreateInfo cubemapShaderStages[] = {cubemapVertStageInfo, cubemapFragStageInfo};
 
     // Set up descriptor pool and set for textures
-    VkDescriptorPoolSize poolSizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512}};
+    VkDescriptorPoolSize poolSizes[] = {
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (1 + 1 + 1 + 1 + 1) * NUM_FRAMES} // 5 storage buffers per frame for clustering
+    };
 
     VkDescriptorPoolCreateInfo descriptorPoolInfo{};
     descriptorPoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     descriptorPoolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT
                                | VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
-    descriptorPoolInfo.maxSets = 1;
-    descriptorPoolInfo.poolSizeCount = 1;
+    descriptorPoolInfo.maxSets = 1 + NUM_FRAMES;
+    descriptorPoolInfo.poolSizeCount = 2;
     descriptorPoolInfo.pPoolSizes = poolSizes;
 
     VK_CHECK(vkCreateDescriptorPool(device, &descriptorPoolInfo, nullptr, &descriptorPool));
@@ -815,13 +834,84 @@ void InitPipelines(RenderPipelineInitInfo& info)
 
     VK_CHECK(vkAllocateDescriptorSets(device, &descriptorAllocInfo, &texDescriptorSet));
 
+    // Cluster descriptor set
+    VkDescriptorSetLayoutBinding clusterBindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // Point Lights
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // Spot Lights
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}, // Cluster AABBs
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // Light Grid
+        {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}  // Light Index List
+    };
+
+    VkDescriptorSetLayoutCreateInfo clusterLayoutInfo{};
+    clusterLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    clusterLayoutInfo.bindingCount = sizeof(clusterBindings) / sizeof(clusterBindings[0]);
+    clusterLayoutInfo.pBindings = clusterBindings;
+    VK_CHECK(vkCreateDescriptorSetLayout(device, &clusterLayoutInfo, nullptr, &clusterDescriptorLayout));
+
+    for (int i = 0; i < NUM_FRAMES; ++i) {
+        VkDescriptorSetAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        allocInfo.descriptorPool = descriptorPool;
+        allocInfo.descriptorSetCount = 1;
+        allocInfo.pSetLayouts = &clusterDescriptorLayout;
+        VK_CHECK(vkAllocateDescriptorSets(device, &allocInfo, &frames[i].clusterDescriptorSet));
+
+        VkDescriptorBufferInfo pointLightInfo{ frames[i].pointLightBuffer.buffer, 0, VK_WHOLE_SIZE };
+        VkDescriptorBufferInfo spotLightInfo{ frames[i].spotLightBuffer.buffer, 0, VK_WHOLE_SIZE };
+        VkDescriptorBufferInfo clusterAABBInfo{ frames[i].clusterAABBs.buffer, 0, VK_WHOLE_SIZE };
+        VkDescriptorBufferInfo lightGridInfo{ frames[i].lightGrid.buffer, 0, VK_WHOLE_SIZE };
+        VkDescriptorBufferInfo lightIndexListInfo{ frames[i].lightIndexList.buffer, 0, VK_WHOLE_SIZE };
+
+        VkWriteDescriptorSet descriptorWrites[] = {
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frames[i].clusterDescriptorSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &pointLightInfo, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frames[i].clusterDescriptorSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &spotLightInfo, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frames[i].clusterDescriptorSet, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &clusterAABBInfo, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frames[i].clusterDescriptorSet, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lightGridInfo, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frames[i].clusterDescriptorSet, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lightIndexListInfo, nullptr },
+        };
+        vkUpdateDescriptorSets(device, sizeof(descriptorWrites) / sizeof(descriptorWrites[0]), descriptorWrites, 0, nullptr);
+    }
+
 
     // Create render pipeline layouts
 
+    // Create render pipeline layouts
+
+    // Cluster compute pipeline
+    VkPipelineLayoutCreateInfo clusterLayoutInfo{};
+    clusterLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    clusterLayoutInfo.setLayoutCount = 1;
+    clusterLayoutInfo.pSetLayouts = &clusterDescriptorLayout;
+    VkPushConstantRange clusterPushConstants;
+    clusterPushConstants.offset = 0;
+    clusterPushConstants.size = sizeof(ClusterPushConstants);
+    clusterPushConstants.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    clusterLayoutInfo.pushConstantRangeCount = 1;
+    clusterLayoutInfo.pPushConstantRanges = &clusterPushConstants;
+
+    VK_CHECK(vkCreatePipelineLayout(device, &clusterLayoutInfo, nullptr, &clusterPipelineLayout));
+
+    // Color pipeline
+    VkDescriptorSetLayout colorLayouts[] = {texDescriptorLayout, clusterDescriptorLayout};
+    VkPipelineLayoutCreateInfo colorLayoutInfo{};
+    colorLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    colorLayoutInfo.setLayoutCount = 2;
+    colorLayoutInfo.pSetLayouts = colorLayouts;
+    VkPushConstantRange colorPushConstants;
+    colorPushConstants.offset = 0;
+    colorPushConstants.size = sizeof(ColorPushConstants);
+    colorPushConstants.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    colorLayoutInfo.pushConstantRangeCount = 1;
+    colorLayoutInfo.pPushConstantRanges = &colorPushConstants;
+
+    VK_CHECK(vkCreatePipelineLayout(device, &colorLayoutInfo, nullptr, &colorPipelineLayout));
+
+    // Other pipelines
     VkPushConstantRange pushConstants;
     pushConstants.offset = 0;
-    pushConstants.size = sizeof(VkDeviceAddress) + sizeof(VertPushConstants) + sizeof(FragPushConstants);
-    pushConstants.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    pushConstants.size = sizeof(VkDeviceAddress) + sizeof(VertPushConstants);
+    pushConstants.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 
     VkPushConstantRange cubePushConstants;
     cubePushConstants.offset = 0;
@@ -845,15 +935,6 @@ void InitPipelines(RenderPipelineInitInfo& info)
     cubemapLayoutInfo.pPushConstantRanges = &cubePushConstants;
 
     VK_CHECK(vkCreatePipelineLayout(device, &cubemapLayoutInfo, nullptr, &cubemapPipelineLayout));
-
-    VkPipelineLayoutCreateInfo colorLayoutInfo{};
-    colorLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    colorLayoutInfo.setLayoutCount = 1;
-    colorLayoutInfo.pSetLayouts = &texDescriptorLayout;
-    colorLayoutInfo.pushConstantRangeCount = 1;
-    colorLayoutInfo.pPushConstantRanges = &pushConstants;
-
-    VK_CHECK(vkCreatePipelineLayout(device, &colorLayoutInfo, nullptr, &colorPipelineLayout));
 
 
     // Create render pipelines (AKA fill in 20000 info structs)
@@ -1027,10 +1108,19 @@ void InitPipelines(RenderPipelineInitInfo& info)
     VK_CHECK(vkCreateGraphicsPipelines(device, nullptr, 1, &depthPipelineInfo, nullptr, &depthPipeline));
     VK_CHECK(vkCreateGraphicsPipelines(device, nullptr, 1, &colorPipelineInfo, nullptr, &colorPipeline));
 
+    // Create cluster culling compute pipeline
+    VkComputePipelineCreateInfo clusterPipelineInfo{};
+    clusterPipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    clusterPipelineInfo.layout = clusterPipelineLayout;
+    clusterPipelineInfo.stage = CreateStageInfo(VK_SHADER_STAGE_COMPUTE_BIT, clusterCullingShader, "main");
+    VK_CHECK(vkCreateComputePipelines(device, nullptr, 1, &clusterPipelineInfo, nullptr, &clusterPipeline));
+
+
     vkDestroyShaderModule(device, depthShader, nullptr);
 #if DEFAULT_SLANG
     vkDestroyShaderModule(device, colorShader, nullptr);
     vkDestroyShaderModule(device, cubemapShader, nullptr);
+    vkDestroyShaderModule(device, clusterCullingShader, nullptr);
 #else
     vkDestroyShaderModule(device, colorVertShader, nullptr);
     vkDestroyShaderModule(device, colorFragShader, nullptr);
@@ -1325,8 +1415,9 @@ void SetCubemapInfo(glm::vec3 lightPos, f32 farPlane)
 
 void SetLights(glm::vec3 ambientLight,
                u32 dirCount, VkDirLightData* dirData, LightCascade* dirCascades,
-               u32 spotCount, VkSpotLightData* spotData,
-               u32 pointCount, VkPointLightData* pointData)
+               u32 spotCount, SpotLight* spotData,
+               u32 pointCount, PointLight* pointData,
+               float zNear, float zFar)
 {
     VkCommandBuffer& cmd = frames[frameNum].commandBuffer;
 
@@ -1341,24 +1432,30 @@ void SetLights(glm::vec3 ambientLight,
     if (spotCount > 0)
     {
         void* spotLightData = frames[frameNum].spotLightBuffer.allocation->GetMappedData();
-        memcpy(spotLightData, spotData, sizeof(VkSpotLightData) * spotCount);
+        memcpy(spotLightData, spotData, sizeof(SpotLight) * spotCount);
     }
 
     if (pointCount > 0)
     {
         void* pointLightData = frames[frameNum].pointLightBuffer.allocation->GetMappedData();
-        memcpy(pointLightData, pointData, sizeof(VkPointLightData) * pointCount);
+        memcpy(pointLightData, pointData, sizeof(PointLight) * pointCount);
     }
 
-    FragPushConstants pushConstants = {frames[frameNum].dirLightBuffer.address,
-                                       frames[frameNum].dirCascadeBuffer.address,
-                                       frames[frameNum].spotLightBuffer.address,
-                                       frames[frameNum].pointLightBuffer.address,
-                                       dirCount, NUM_CASCADES, spotCount, pointCount,
-                                       ambientLight};
+    ColorPushConstants pushConstants = {
+        frames[frameNum].cameraBuffers[mainCamIndex].address,
+        frames[frameNum].objectBuffer.address,
+        0, // vertex address is set per mesh
+        frames[frameNum].dirLightBuffer.address,
+        frames[frameNum].dirCascadeBuffer.address,
+        dirCount,
+        NUM_CASCADES,
+        ambientLight,
+        zNear,
+        zFar
+    };
 
     vkCmdPushConstants(cmd, colorPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                       sizeof(VkDeviceAddress) + sizeof(VertPushConstants), sizeof(FragPushConstants), &pushConstants);
+                       0, sizeof(ColorPushConstants), &pushConstants);
 }
 
 // Send the matrices of the models to render (Must be called between InitFrame and EndFrame)
@@ -1561,9 +1658,7 @@ void RenderUpdate(RenderFrameInfo& info)
                                 dirInfo.diffuse, dirInfo.specular});
     }
 
-
-    std::vector<VkSpotLightData> spotLightData;
-
+    std::vector<SpotLight> spotLightData;
     for (SpotLightRenderInfo spotInfo : info.spotLights)
     {
         Transform3D spotTransform = spotInfo.transform;
@@ -1587,14 +1682,13 @@ void RenderUpdate(RenderFrameInfo& info)
         }
         EndPass();
 
-        spotLightData.push_back({spotProj * spotView, spotTransform.position, GetForwardVector(&spotTransform),
-                                 lightEntry.shadowMap.descriptorIndex, spotInfo.diffuse, spotInfo.specular,
+        spotLightData.push_back({spotProj * spotView, spotTransform.position, spotInfo.range,
+                                 spotInfo.diffuse, spotInfo.specular, GetForwardVector(&spotTransform),
                                  cosf(glm::radians(spotInfo.innerCone)), cosf(glm::radians(spotInfo.outerCone)),
-                                 spotInfo.range});
+                                 lightEntry.shadowMap.descriptorIndex});
     }
 
-    std::vector<VkPointLightData> pointLightData;
-
+    std::vector<PointLight> pointLightData;
     for (PointLightRenderInfo pointInfo : info.pointLights)
     {
         Transform3D pointTransform = pointInfo.transform;
@@ -1629,11 +1723,29 @@ void RenderUpdate(RenderFrameInfo& info)
         }
         EndPass();
 
-        pointLightData.push_back({pointPos, lightEntry.shadowMap.descriptorIndex,
+        pointLightData.push_back({pointPos, pointInfo.maxRange,
                                   pointInfo.diffuse, pointInfo.specular,
-                                  pointInfo.constant, pointInfo.linear, pointInfo.quadratic,
-                                  pointInfo.maxRange});
+                                  lightEntry.shadowMap.descriptorIndex, pointInfo.maxRange});
     }
+
+    // Cluster Culling
+    VkCommandBuffer& cmd = frames[frameNum].commandBuffer;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, clusterPipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, clusterPipelineLayout, 0, 1, &frames[frameNum].clusterDescriptorSet, 0, nullptr);
+
+    ClusterPushConstants clusterConstants {
+        view, proj, (uint32_t)pointLightData.size(), (uint32_t)spotLightData.size(), info.cameraNear, info.cameraFar
+    };
+    vkCmdPushConstants(cmd, clusterPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ClusterPushConstants), &clusterConstants);
+
+    vkCmdDispatch(cmd, CLUSTER_SIZE_X, CLUSTER_SIZE_Y, CLUSTER_SIZE_Z);
+
+    // Memory barrier to ensure compute shader finishes before fragment shader reads its output
+    VkMemoryBarrier memoryBarrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+
 
     BeginDepthPass(CullMode::BACK);
 
@@ -1651,11 +1763,13 @@ void RenderUpdate(RenderFrameInfo& info)
     EndPass();
 
     BeginColorPass(CullMode::BACK);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, colorPipelineLayout, 1, 1, &frames[frameNum].clusterDescriptorSet, 0, nullptr);
 
     SetLights({0.1f, 0.1f, 0.1f},
               dirLightData.size(), dirLightData.data(), cascades.data(),
               spotLightData.size(), spotLightData.data(),
-              pointLightData.size(), pointLightData.data());
+              pointLightData.size(), pointLightData.data(),
+              info.cameraNear, info.cameraFar);
 
     startIndex = 0;
     for (std::pair<MeshID, u32> pair: meshCounts)
